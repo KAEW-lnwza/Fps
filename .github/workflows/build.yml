@@ -1,1 +1,700 @@
+# ไฟล์เดียวจบ: วางไฟล์นี้ที่ .github/workflows/build.yml ใน repo แล้ว GitHub จะสร้างโปรเจกต์ + บิวด์ APK ให้เอง
+name: Build APK
 
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate project files
+        run: |
+          mkdir -p app/src/main/java/com/example/fpsbattery app/src/main/res/drawable
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FpsBattery"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.fpsbattery"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.fpsbattery"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="FPS &amp; Battery"
+                  android:theme="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".OverlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="fps_battery_overlay" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#1B5E20"
+                  android:pathData="M0,0h108v108h-108z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M24,72h12v12h-12z M44,52h12v32h-12z M64,32h12v52h-12z" />
+          </vector>
+          EOF
+          cat > app/src/main/res/drawable/ic_stat.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp"
+              android:height="24dp"
+              android:viewportWidth="24"
+              android:viewportHeight="24">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M4,16h4v4h-4z M10,10h4v10h-4z M16,4h4v16h-4z" />
+          </vector>
+          EOF
+          cat > app/src/main/java/com/example/fpsbattery/Prefs.kt <<'EOF'
+          package com.example.fpsbattery
+
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.graphics.Color
+
+          object Prefs {
+              const val FILE = "overlay_prefs"
+
+              const val SHOW_FPS = "show_fps"
+              const val SHOW_BATTERY = "show_battery"
+              const val HORIZONTAL = "horizontal"
+              const val LOCKED = "locked"
+              const val TEXT_SIZE = "text_size"
+              const val OPACITY = "opacity"
+              const val COLOR = "color"
+              const val POS_X = "pos_x"
+              const val POS_Y = "pos_y"
+
+              val DEFAULT_COLOR: Int = Color.rgb(0, 255, 0)
+
+              fun get(ctx: Context): SharedPreferences =
+                  ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+          }
+          EOF
+          cat > app/src/main/java/com/example/fpsbattery/OverlayService.kt <<'EOF'
+          package com.example.fpsbattery
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.content.SharedPreferences
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.os.BatteryManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.provider.Settings
+          import android.util.TypedValue
+          import android.view.Choreographer
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class OverlayService : Service() {
+
+              companion object {
+                  @Volatile
+                  var running = false
+                  const val ACTION_STOP = "com.example.fpsbattery.STOP"
+                  private const val CHANNEL_ID = "overlay"
+                  private const val NOTIF_ID = 1
+              }
+
+              private lateinit var wm: WindowManager
+              private lateinit var prefs: SharedPreferences
+              private lateinit var lp: WindowManager.LayoutParams
+              private lateinit var fpsView: TextView
+              private lateinit var batView: TextView
+              private var root: LinearLayout? = null
+              private val handler = Handler(Looper.getMainLooper())
+
+              private val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                      WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+
+              // ---------- FPS (นับจำนวนเฟรมที่ระบบวาดต่อวินาทีด้วย Choreographer) ----------
+              private var frameCount = 0
+              private var windowStart = 0L
+
+              private val frameCallback = object : Choreographer.FrameCallback {
+                  override fun doFrame(frameTimeNanos: Long) {
+                      if (windowStart == 0L) {
+                          windowStart = frameTimeNanos
+                          frameCount = 0
+                      } else {
+                          frameCount++
+                          val elapsed = frameTimeNanos - windowStart
+                          if (elapsed >= 1_000_000_000L) {
+                              val fps = Math.round(frameCount * 1_000_000_000f / elapsed)
+                              fpsView.text = "FPS $fps"
+                              frameCount = 0
+                              windowStart = frameTimeNanos
+                          }
+                      }
+                      if (running) Choreographer.getInstance().postFrameCallback(this)
+                  }
+              }
+
+              // ---------- แบตเตอรี่ ----------
+              private val batteryTick = object : Runnable {
+                  override fun run() {
+                      batView.text = batteryText()
+                      handler.postDelayed(this, 2000)
+                  }
+              }
+
+              private fun batteryText(): String {
+                  val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                  val level = i?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                  val scale = i?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+                  val status = i?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+                  val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                          status == BatteryManager.BATTERY_STATUS_FULL
+                  val pct = if (level >= 0 && scale > 0) level * 100 / scale else -1
+                  val pctText = if (pct >= 0) "$pct%" else "--%"
+                  return "BAT $pctText" + if (charging) "+" else ""
+              }
+
+              // ---------- ลากย้ายตำแหน่ง (ทำงานเฉพาะตอนไม่ล็อก) ----------
+              private var startX = 0
+              private var startY = 0
+              private var touchX = 0f
+              private var touchY = 0f
+
+              private val dragListener = View.OnTouchListener { _, e ->
+                  when (e.action) {
+                      MotionEvent.ACTION_DOWN -> {
+                          startX = lp.x
+                          startY = lp.y
+                          touchX = e.rawX
+                          touchY = e.rawY
+                          true
+                      }
+                      MotionEvent.ACTION_MOVE -> {
+                          lp.x = startX + (e.rawX - touchX).toInt()
+                          lp.y = startY + (e.rawY - touchY).toInt()
+                          root?.let { wm.updateViewLayout(it, lp) }
+                          true
+                      }
+                      MotionEvent.ACTION_UP -> {
+                          prefs.edit().putInt(Prefs.POS_X, lp.x).putInt(Prefs.POS_Y, lp.y).apply()
+                          true
+                      }
+                      else -> false
+                  }
+              }
+
+              private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+                  applyStyle()
+              }
+
+              // ---------- lifecycle ----------
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  prefs = Prefs.get(this)
+                  prefs.registerOnSharedPreferenceChangeListener(prefListener)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  startAsForeground()
+                  if (!Settings.canDrawOverlays(this)) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  if (root == null) {
+                      createOverlay()
+                      running = true
+                      windowStart = 0L
+                      Choreographer.getInstance().postFrameCallback(frameCallback)
+                      handler.post(batteryTick)
+                  }
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  handler.removeCallbacksAndMessages(null)
+                  Choreographer.getInstance().removeFrameCallback(frameCallback)
+                  prefs.unregisterOnSharedPreferenceChangeListener(prefListener)
+                  root?.let {
+                      try {
+                          wm.removeView(it)
+                      } catch (e: Exception) {
+                      }
+                  }
+                  root = null
+                  super.onDestroy()
+              }
+
+              private fun startAsForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL_ID, "FPS Overlay", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val stopPi = PendingIntent.getService(
+                      this, 0,
+                      Intent(this, OverlayService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val openPi = PendingIntent.getActivity(
+                      this, 1,
+                      Intent(this, MainActivity::class.java),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val n = Notification.Builder(this, CHANNEL_ID)
+                      .setSmallIcon(R.drawable.ic_stat)
+                      .setContentTitle("FPS & Battery กำลังแสดงอยู่")
+                      .setContentText("แตะเพื่อเปิดการตั้งค่า")
+                      .setContentIntent(openPi)
+                      .addAction(android.R.drawable.ic_menu_close_clear_cancel, "หยุด", stopPi)
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(NOTIF_ID, n)
+                  }
+              }
+
+              // ---------- overlay view ----------
+              private fun createOverlay() {
+                  val dp = resources.displayMetrics.density
+                  val container = LinearLayout(this)
+                  container.gravity = Gravity.CENTER_VERTICAL
+                  container.setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
+
+                  fpsView = TextView(this)
+                  batView = TextView(this)
+                  for (t in listOf(fpsView, batView)) {
+                      t.typeface = Typeface.DEFAULT_BOLD
+                      t.setShadowLayer(3f, 0f, 0f, Color.BLACK)
+                      t.includeFontPadding = false
+                  }
+                  fpsView.text = "FPS --"
+                  batView.text = batteryText()
+                  container.addView(
+                      fpsView,
+                      LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                  )
+                  container.addView(
+                      batView,
+                      LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                  )
+
+                  lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      baseFlags,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = prefs.getInt(Prefs.POS_X, 40)
+                  lp.y = prefs.getInt(Prefs.POS_Y, 80)
+
+                  container.setOnTouchListener(dragListener)
+                  wm.addView(container, lp)
+                  root = container
+                  applyStyle()
+              }
+
+              private fun applyStyle() {
+                  val r = root ?: return
+                  val dp = resources.displayMetrics.density
+
+                  val horizontal = prefs.getBoolean(Prefs.HORIZONTAL, true)
+                  val showFps = prefs.getBoolean(Prefs.SHOW_FPS, true)
+                  val showBat = prefs.getBoolean(Prefs.SHOW_BATTERY, true)
+                  val size = prefs.getInt(Prefs.TEXT_SIZE, 16).toFloat()
+                  val color = prefs.getInt(Prefs.COLOR, Prefs.DEFAULT_COLOR)
+                  val opacity = prefs.getInt(Prefs.OPACITY, 90)
+                  val locked = prefs.getBoolean(Prefs.LOCKED, false)
+
+                  r.orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                  r.alpha = opacity / 100f
+
+                  val bg = GradientDrawable()
+                  bg.setColor(Color.argb(140, 0, 0, 0))
+                  bg.cornerRadius = 10 * dp
+                  r.background = bg
+
+                  for (t in listOf(fpsView, batView)) {
+                      t.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+                      t.setTextColor(color)
+                  }
+                  fpsView.visibility = if (showFps) View.VISIBLE else View.GONE
+                  batView.visibility = if (showBat) View.VISIBLE else View.GONE
+                  r.visibility = if (showFps || showBat) View.VISIBLE else View.GONE
+
+                  val blp = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.WRAP_CONTENT,
+                      ViewGroup.LayoutParams.WRAP_CONTENT
+                  )
+                  if (showFps && showBat) {
+                      if (horizontal) blp.leftMargin = (12 * dp).toInt() else blp.topMargin = (2 * dp).toInt()
+                  }
+                  batView.layoutParams = blp
+
+                  lp.x = prefs.getInt(Prefs.POS_X, 40)
+                  lp.y = prefs.getInt(Prefs.POS_Y, 80)
+                  // ล็อก = ปล่อยให้ทัชทะลุผ่านไปยังแอป/เกมด้านล่าง ลากไม่ได้
+                  lp.flags = if (locked) {
+                      baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                  } else {
+                      baseFlags
+                  }
+                  try {
+                      wm.updateViewLayout(r, lp)
+                  } catch (e: Exception) {
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/fpsbattery/MainActivity.kt <<'EOF'
+          package com.example.fpsbattery
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.View
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.SeekBar
+          import android.widget.Switch
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var prefs: SharedPreferences
+              private lateinit var toggleBtn: Button
+              private var dp = 1f
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = Prefs.get(this)
+                  dp = resources.displayMetrics.density
+
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+                  buildUi()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refreshButton()
+              }
+
+              private fun buildUi() {
+                  val pad = (16 * dp).toInt()
+                  val col = LinearLayout(this)
+                  col.orientation = LinearLayout.VERTICAL
+                  col.setPadding(pad, pad, pad, pad)
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(col)
+                  setContentView(scroll)
+
+                  val title = TextView(this)
+                  title.text = "FPS & Battery Overlay"
+                  title.textSize = 22f
+                  title.setTypeface(title.typeface, Typeface.BOLD)
+                  col.addView(title)
+
+                  toggleBtn = Button(this)
+                  toggleBtn.setOnClickListener { toggleOverlay() }
+                  col.addView(toggleBtn)
+
+                  // ----- สวิตช์ -----
+                  col.addView(label("การแสดงผล"))
+                  col.addView(switchRow("แสดง FPS", Prefs.SHOW_FPS, true))
+                  col.addView(switchRow("แสดงเปอร์เซ็นต์แบตเตอรี่", Prefs.SHOW_BATTERY, true))
+                  col.addView(switchRow("เรียงแนวนอน (ปิด = เรียงแนวตั้ง)", Prefs.HORIZONTAL, true))
+                  col.addView(switchRow("ล็อกตำแหน่งให้อยู่กับที่ (แตะทะลุไปยังแอปด้านล่าง)", Prefs.LOCKED, false))
+
+                  // ----- ขนาด / ความเข้ม -----
+                  slider(col, "ขนาดตัวอักษร", 8, 60, prefs.getInt(Prefs.TEXT_SIZE, 16), " sp") {
+                      prefs.edit().putInt(Prefs.TEXT_SIZE, it).apply()
+                  }
+                  slider(col, "ความเข้ม (ต่ำ = จาง)", 10, 100, prefs.getInt(Prefs.OPACITY, 90), "%") {
+                      prefs.edit().putInt(Prefs.OPACITY, it).apply()
+                  }
+
+                  // ----- สี -----
+                  col.addView(label("สี"))
+                  val current = prefs.getInt(Prefs.COLOR, Prefs.DEFAULT_COLOR)
+                  val rgb = intArrayOf(Color.red(current), Color.green(current), Color.blue(current))
+
+                  val preview = View(this)
+                  preview.setBackgroundColor(current)
+                  col.addView(preview, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (32 * dp).toInt()))
+
+                  val presets = intArrayOf(
+                      Color.rgb(0, 255, 0), Color.WHITE, Color.YELLOW, Color.CYAN,
+                      Color.rgb(255, 64, 64), Color.rgb(255, 152, 0), Color.MAGENTA
+                  )
+                  val presetRow = LinearLayout(this)
+                  for (c in presets) {
+                      val b = Button(this)
+                      b.setBackgroundColor(c)
+                      b.setOnClickListener {
+                          prefs.edit().putInt(Prefs.COLOR, c).apply()
+                          recreate()
+                      }
+                      val p = LinearLayout.LayoutParams(0, (40 * dp).toInt(), 1f)
+                      p.setMargins(2, 8, 2, 8)
+                      presetRow.addView(b, p)
+                  }
+                  col.addView(presetRow)
+
+                  fun saveColor() {
+                      val nc = Color.rgb(rgb[0], rgb[1], rgb[2])
+                      preview.setBackgroundColor(nc)
+                      prefs.edit().putInt(Prefs.COLOR, nc).apply()
+                  }
+                  slider(col, "แดง (R)", 0, 255, rgb[0], "") { rgb[0] = it; saveColor() }
+                  slider(col, "เขียว (G)", 0, 255, rgb[1], "") { rgb[1] = it; saveColor() }
+                  slider(col, "น้ำเงิน (B)", 0, 255, rgb[2], "") { rgb[2] = it; saveColor() }
+
+                  // ----- รีเซ็ตตำแหน่ง -----
+                  val reset = Button(this)
+                  reset.text = "รีเซ็ตตำแหน่งกลับมุมซ้ายบน"
+                  reset.setOnClickListener {
+                      prefs.edit().putInt(Prefs.POS_X, 40).putInt(Prefs.POS_Y, 80).apply()
+                  }
+                  col.addView(reset)
+
+                  val note = TextView(this)
+                  note.text = "วิธีย้ายตำแหน่ง: ปิดล็อก แล้วลากกรอบ FPS ที่ลอยอยู่ไปวางที่ต้องการ จากนั้นเปิดล็อก\n\n" +
+                          "หมายเหตุ: ตัวเลข FPS คืออัตราเฟรมที่ระบบวาดหน้าจอ (ใกล้เคียงรีเฟรชเรตและความลื่นของเครื่อง) " +
+                          "ไม่ใช่เฟรมเรตภายในเกมโดยตรง ซึ่งแอปปกติอ่านไม่ได้หากไม่มี root/Shizuku"
+                  note.textSize = 13f
+                  note.setPadding(0, (16 * dp).toInt(), 0, 0)
+                  col.addView(note)
+              }
+
+              private fun toggleOverlay() {
+                  val svc = Intent(this, OverlayService::class.java)
+                  if (OverlayService.running) {
+                      stopService(svc)
+                      OverlayService.running = false
+                  } else {
+                      if (!Settings.canDrawOverlays(this)) {
+                          Toast.makeText(
+                              this,
+                              "เปิดสิทธิ์ \"แสดงทับแอปอื่น\" ให้แอปนี้ แล้วกลับมากดเริ่มอีกครั้ง",
+                              Toast.LENGTH_LONG
+                          ).show()
+                          startActivity(
+                              Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                          )
+                          return
+                      }
+                      startForegroundService(svc)
+                      OverlayService.running = true
+                  }
+                  refreshButton()
+              }
+
+              private fun refreshButton() {
+                  toggleBtn.text = if (OverlayService.running) "หยุดแสดง Overlay" else "เริ่มแสดง Overlay"
+              }
+
+              // ---------- helpers ----------
+              private fun label(text: String): TextView {
+                  val t = TextView(this)
+                  t.text = text
+                  t.textSize = 16f
+                  t.setPadding(0, (12 * dp).toInt(), 0, (4 * dp).toInt())
+                  return t
+              }
+
+              private fun switchRow(text: String, key: String, def: Boolean): Switch {
+                  val s = Switch(this)
+                  s.text = text
+                  s.textSize = 16f
+                  s.isChecked = prefs.getBoolean(key, def)
+                  s.setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt())
+                  s.setOnCheckedChangeListener { _, v -> prefs.edit().putBoolean(key, v).apply() }
+                  return s
+              }
+
+              private fun slider(
+                  parent: LinearLayout, title: String, lo: Int, hi: Int, init: Int,
+                  unit: String, onChange: (Int) -> Unit
+              ) {
+                  val tv = label("$title: $init$unit")
+                  val sb = SeekBar(this)
+                  sb.max = hi - lo
+                  sb.progress = init - lo
+                  sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                          val v = p + lo
+                          tv.text = "$title: $v$unit"
+                          if (fromUser) onChange(v)
+                      }
+
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  parent.addView(tv)
+                  parent.addView(sb)
+              }
+          }
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FpsBattery-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          name: Build ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
